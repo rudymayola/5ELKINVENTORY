@@ -1585,19 +1585,30 @@ export default function Home() {
   if(authLoading)return <main className="storage-screen"><p>Connecting to Supabase…</p></main>;
 
   if(!user)return <main className="auth-page">
-    <form className="auth-card" onSubmit={handleAuthSubmit}>
-      <Image className="auth-logo" src="/5elk-logo.png" width={468} height={484} alt="Own It inventory logo"/>
-      <p className="eyebrow">Own It Inventory</p>
-      <h1>{authMode==="signUp"?"Create your account":"Sign in"}</h1>
-      <label>Email<input name="email" type="email" required autoComplete="email" /></label>
-      <label>Password<input name="password" type="password" required minLength={6} autoComplete={authMode==="signUp"?"new-password":"current-password"} /></label>
-      {authError&&<p className="auth-error" role="alert">{authError}</p>}
-      {authMessage&&<p className="auth-message" role="status">{authMessage}</p>}
-      <button type="submit" className="add-button auth-submit" disabled={authBusy}>{authBusy?"Please wait…":authMode==="signUp"?"Create account":"Sign in"}</button>
-      <button type="button" className="auth-mode-toggle" disabled={authBusy} onClick={()=>{setAuthMode(mode=>mode==="signIn"?"signUp":"signIn");setAuthError("");setAuthMessage("");}}>
-        {authMode==="signUp"?"Already have an account? Sign in":"New here? Create an account"}
-      </button>
-    </form>
+    <div className="auth-layout">
+      <section className="auth-showcase" aria-label="Own It Inventory">
+        <Image className="auth-showcase-logo" src="/5elk-logo.png" width={468} height={484} alt="Own It inventory logo"/>
+        <div className="auth-showcase-copy">
+          <p>INVENTORY MANAGEMENT</p>
+          <h2>Keep your inventory in view.</h2>
+          <span>Manage your equipment, stations, and team in one place.</span>
+        </div>
+        <div className="auth-showcase-indicators" aria-hidden="true"><span/><span/><span className="active"/></div>
+      </section>
+      <form className="auth-card" onSubmit={handleAuthSubmit}>
+        <p className="auth-form-eyebrow">{authMode==="signUp"?"GET STARTED":"WELCOME BACK"}</p>
+        <h1>{authMode==="signUp"?"Create an account":"Sign in"}</h1>
+        <p className="auth-form-description">{authMode==="signUp"?"Create an account to access your inventory.":"Sign in to continue to your inventory."}</p>
+        <label>Email<input name="email" type="email" required autoComplete="email" /></label>
+        <label>Password<input name="password" type="password" required minLength={6} autoComplete={authMode==="signUp"?"new-password":"current-password"} /></label>
+        {authError&&<p className="auth-error" role="alert">{authError}</p>}
+        {authMessage&&<p className="auth-message" role="status">{authMessage}</p>}
+        <button type="submit" className="add-button auth-submit" disabled={authBusy}>{authBusy?"Please wait…":authMode==="signUp"?"Create account":"Sign in"}</button>
+        <button type="button" className="auth-mode-toggle" disabled={authBusy} onClick={()=>{setAuthMode(mode=>mode==="signIn"?"signUp":"signIn");setAuthError("");setAuthMessage("");}}>
+          {authMode==="signUp"?"Already have an account? Sign in":"New here? Create an account"}
+        </button>
+      </form>
+    </div>
   </main>;
 
   if(cloudLoadError)return <main className="auth-page">
