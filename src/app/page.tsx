@@ -19,6 +19,7 @@ type ActivityRecord = { id:string; action:ActivityAction; entity:string; label:s
 type InventoryRole = "admin"|"user";
 type UserProfile = { id:string; email:string|null; role:InventoryRole; created_at:string };
 const assetPages=["CPU","Monitor","Headset","Camera","Mouse","Keyboard"] as const;
+const authShowcasePhotos=["/auth-showcase-event.jpg","/auth-showcase-team.png","/auth-showcase-office.png"];
 type CsvEquipmentKind = "Monitor"|"Headset"|"Camera"|"Mouse"|"Keyboard";
 type AssignableEquipmentKind = CsvEquipmentKind|"CPU";
 type EquipmentStatusFilter = "All"|"Deployed"|"Vacant";
@@ -196,6 +197,7 @@ export default function Home() {
   const [authBusy,setAuthBusy]=useState(false);
   const [signOutConfirmOpen,setSignOutConfirmOpen]=useState(false);
   const [authMode,setAuthMode]=useState<"signIn"|"signUp">("signIn");
+  const [authShowcaseIndex,setAuthShowcaseIndex]=useState(0);
   const [authError,setAuthError]=useState("");
   const [authMessage,setAuthMessage]=useState("");
   const [cloudLoadError,setCloudLoadError]=useState("");
@@ -287,6 +289,16 @@ export default function Home() {
     setKeyboards(snapshot.keyboards);
     setActivityLog(snapshot.activities);
   }
+
+  useEffect(()=>{
+    if(!supabase||user||authLoading||window.matchMedia("(prefers-reduced-motion: reduce)").matches)return;
+
+    const intervalId=window.setInterval(()=>{
+      setAuthShowcaseIndex(index=>(index+1)%authShowcasePhotos.length);
+    },6000);
+
+    return ()=>window.clearInterval(intervalId);
+  },[authLoading,supabase,user]);
 
   useEffect(()=>{
     if(!supabase)return;
@@ -1587,13 +1599,32 @@ export default function Home() {
   if(!user)return <main className="auth-page">
     <div className="auth-layout">
       <section className="auth-showcase" aria-label="Own It Inventory">
+        {authShowcasePhotos.map((photo,index)=><Image
+          key={photo}
+          className={`auth-showcase-photo${index===authShowcaseIndex?" active":""}`}
+          src={photo}
+          alt=""
+          aria-hidden="true"
+          fill
+          sizes="(max-width: 720px) 100vw, 50vw"
+          loading="eager"
+        />)}
         <Image className="auth-showcase-logo" src="/5elk-logo.png" width={468} height={484} alt="Own It inventory logo"/>
         <div className="auth-showcase-copy">
           <p>INVENTORY MANAGEMENT</p>
           <h2>Keep your inventory in view.</h2>
           <span>Manage your equipment, stations, and team in one place.</span>
         </div>
-        <div className="auth-showcase-indicators" aria-hidden="true"><span/><span/><span className="active"/></div>
+        <div className="auth-showcase-indicators" role="group" aria-label="Choose a background photo">
+          {authShowcasePhotos.map((photo,index)=><button
+            key={photo}
+            type="button"
+            className={index===authShowcaseIndex?"active":""}
+            aria-label={`Show background photo ${index+1}`}
+            aria-pressed={index===authShowcaseIndex}
+            onClick={()=>setAuthShowcaseIndex(index)}
+          />)}
+        </div>
       </section>
       <form className="auth-card" onSubmit={handleAuthSubmit}>
         <p className="auth-form-eyebrow">{authMode==="signUp"?"GET STARTED":"WELCOME BACK"}</p>
