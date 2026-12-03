@@ -291,7 +291,7 @@ export default function Home() {
   }
 
   useEffect(()=>{
-    if(!supabase||user||authLoading||window.matchMedia("(prefers-reduced-motion: reduce)").matches)return;
+    if(!supabase||user||authLoading)return;
 
     const intervalId=window.setInterval(()=>{
       setAuthShowcaseIndex(index=>(index+1)%authShowcasePhotos.length);
