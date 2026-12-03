@@ -194,6 +194,7 @@ export default function Home() {
   const [roleChangeBusyUserId,setRoleChangeBusyUserId]=useState<string|null>(null);
   const [authLoading,setAuthLoading]=useState(()=>supabase!==null);
   const [authBusy,setAuthBusy]=useState(false);
+  const [signOutConfirmOpen,setSignOutConfirmOpen]=useState(false);
   const [authMode,setAuthMode]=useState<"signIn"|"signUp">("signIn");
   const [authError,setAuthError]=useState("");
   const [authMessage,setAuthMessage]=useState("");
@@ -533,13 +534,19 @@ export default function Home() {
       setAuthBusy(false);
     }
   }
-  async function handleSignOut() {
+  function handleSignOut() {
+    if(!supabase)return;
+    setAuthError("");
+    setSignOutConfirmOpen(true);
+  }
+  async function confirmSignOut() {
     if(!supabase)return;
     setAuthBusy(true);
     setAuthError("");
     try{
       const {error}=await supabase.auth.signOut();
       if(error)throw error;
+      setSignOutConfirmOpen(false);
     }catch(error){
       setAuthError(getErrorMessage(error,"Could not sign out."));
     }finally{
@@ -563,6 +570,14 @@ export default function Home() {
   const filtered=useMemo(()=>items.filter(item=>`${item.name} ${item.sku}`.toLowerCase().includes(search.toLowerCase())&&(category==="All station numbers"||item.category===category)),[items,search,category]);
   const value=items.reduce((sum,item)=>sum+item.quantity*item.price,0);
   const lowCount=items.filter(item=>item.status==="Low Stock").length;
+  const signOutConfirmation=signOutConfirmOpen&&<div className="modal-backdrop" onMouseDown={event=>event.target===event.currentTarget&&!authBusy&&setSignOutConfirmOpen(false)}>
+    <section className="modal sign-out-confirmation" role="dialog" aria-modal="true" aria-labelledby="sign-out-confirm-title">
+      <div className="modal-heading"><div><p className="eyebrow">Sign out</p><h2 id="sign-out-confirm-title">Are you sure you want to log out?</h2></div><button type="button" onClick={()=>{setSignOutConfirmOpen(false);setAuthError("");}} disabled={authBusy} aria-label="Close sign out confirmation">×</button></div>
+      <p>Your account will be signed out of Own It Inventory.</p>
+      {authError&&<p className="auth-error" role="alert">{authError}</p>}
+      <div className="modal-actions"><button type="button" onClick={()=>{setSignOutConfirmOpen(false);setAuthError("");}} disabled={authBusy}>Cancel</button><button type="button" className="add-button" onClick={confirmSignOut} disabled={authBusy}>{authBusy?"Signing out…":"Log out"}</button></div>
+    </section>
+  </div>;
 
   function addItem(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1594,6 +1609,7 @@ export default function Home() {
       {databaseSetupRequired&&<p>Open your project&apos;s <a className="auth-sql-link" href="https://supabase.com/dashboard/project/hcjziwaayggtrtzvjcki/sql/new" target="_blank" rel="noreferrer">Supabase SQL Editor</a>, run <code>supabase/schema.sql</code> if needed and then <code>supabase/shared-roles-inventory.sql</code> from this project, then retry.</p>}
       <div className="auth-actions"><button type="button" className="add-button" onClick={retryCloudLoad}>Retry</button><button type="button" className="filter-button" onClick={handleSignOut}>Sign out</button></div>
     </section>
+    {signOutConfirmation}
   </main>;
 
   if(!hydrated)return <main className="storage-screen"><p>Loading your Supabase inventory…</p></main>;
@@ -2128,5 +2144,6 @@ export default function Home() {
         <div className="modal-actions"><button type="button" className="add-button" onClick={()=>setQrStation(null)}>Done</button></div>
       </div>
     </div>}
+    {signOutConfirmation}
   </main>;
 }
