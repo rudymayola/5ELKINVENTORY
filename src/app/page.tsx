@@ -1,7 +1,7 @@
 "use client";
 
 import Image from "next/image";
-import { FormEvent, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type ReactNode } from "react";
 import type { User } from "@supabase/supabase-js";
 import { QRCodeSVG } from "qrcode.react";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
@@ -20,6 +20,11 @@ type InventoryRole = "admin"|"user";
 type UserProfile = { id:string; email:string|null; role:InventoryRole; created_at:string };
 const assetPages=["CPU","Monitor","Headset","Camera","Mouse","Keyboard"] as const;
 const authShowcasePhotos=["/auth-showcase-event.jpg","/auth-showcase-office.png"];
+const EMPLOYEE_PHOTO_BUCKET="employee-photos";
+const EMPLOYEE_PHOTO_MAX_BYTES=1024*1024;
+const EMPLOYEE_PHOTO_MAX_DIMENSION=640;
+const EMPLOYEE_PHOTO_URL_TTL_SECONDS=60*60;
+const EMPLOYEE_PHOTO_URL_REFRESH_MS=45*60*1000;
 type CsvEquipmentKind = "Monitor"|"Headset"|"Camera"|"Mouse"|"Keyboard";
 type AssignableEquipmentKind = CsvEquipmentKind|"CPU";
 type EquipmentStatusFilter = "All"|"Deployed"|"Vacant";
@@ -68,6 +73,45 @@ function getErrorMessage(error:unknown,fallback:string):string {
   if(error&&typeof error==="object"&&"message" in error&&typeof error.message==="string"&&error.message.trim())return error.message;
   if(error&&typeof error==="object"&&"code" in error&&typeof error.code==="string")return `${fallback} (code: ${error.code})`;
   return fallback;
+}
+
+function isLegacyEmployeePhoto(photo:string):boolean {
+  return /^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(photo);
+}
+
+function isStoredEmployeePhoto(photo:string):boolean {
+  return /^[0-9a-f-]{36}\/\d+-[0-9a-f-]{36}\.jpg$/i.test(photo);
+}
+
+function employeePhotoDataUrlToFile(photo:string):File {
+  const [metadata,encoded]=photo.split(",",2);
+  const mimeType=metadata.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64$/i)?.[1];
+  if(!mimeType||!encoded)throw new Error("An existing employee photo is not a valid image.");
+  const binary=atob(encoded);
+  const bytes=new Uint8Array(binary.length);
+  for(let index=0;index<binary.length;index++)bytes[index]=binary.charCodeAt(index);
+  return new File([bytes],"employee-photo",{type:mimeType});
+}
+
+async function compressEmployeePhoto(file:File):Promise<File> {
+  if(!file.type.startsWith("image/"))throw new Error("Choose a valid image file.");
+  const bitmap=await createImageBitmap(file);
+  try{
+    const scale=Math.min(1,EMPLOYEE_PHOTO_MAX_DIMENSION/Math.max(bitmap.width,bitmap.height));
+    const canvas=document.createElement("canvas");
+    canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+    canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+    const context=canvas.getContext("2d");
+    if(!context)throw new Error("Could not prepare the employee photo for upload.");
+    context.drawImage(bitmap,0,0,canvas.width,canvas.height);
+    const blob=await new Promise<Blob>((resolve,reject)=>{
+      canvas.toBlob(result=>result?resolve(result):reject(new Error("Could not compress the employee photo.")),"image/jpeg",0.78);
+    });
+    if(blob.size>EMPLOYEE_PHOTO_MAX_BYTES)throw new Error("The compressed photo is still too large. Choose a smaller image.");
+    return new File([blob],"employee-photo.jpg",{type:"image/jpeg"});
+  }finally{
+    bitmap.close();
+  }
 }
 
 function normalizeInventorySnapshot(value:unknown):InventorySnapshot {
@@ -255,7 +299,28 @@ export default function Home() {
   const [employees,setEmployees]=useState<EmployeeRecord[]>([]);
   const [employeeModalOpen,setEmployeeModalOpen]=useState(false);
   const [editingEmployee,setEditingEmployee]=useState<EmployeeRecord|null>(null);
+  const [employeePhotoUrls,setEmployeePhotoUrls]=useState<Record<string,string>>({});
+  const [employeePhotoUploadError,setEmployeePhotoUploadError]=useState("");
+  const [employeePhotoUrlError,setEmployeePhotoUrlError]=useState("");
+  const [employeeStorageCleanupError,setEmployeeStorageCleanupError]=useState("");
+  const [employeePhotoBusy,setEmployeePhotoBusy]=useState(false);
+  const [employeePhotoMigrationRetry,setEmployeePhotoMigrationRetry]=useState(0);
+  const [employeePhotoUrlRetry,setEmployeePhotoUrlRetry]=useState(0);
+  const employeePhotoMigrationAttemptedRef=useRef(new Set<string>());
+  const activeInventoryUserIdRef=useRef<string|null>(null);
   const employeeImportRef=useRef<HTMLInputElement>(null);
+  const uploadEmployeePhoto=useCallback(async(file:File,employeeId:number):Promise<string>=>{
+    if(!supabase||!user)throw new Error("Sign in before uploading employee photos.");
+    const compressedPhoto=await compressEmployeePhoto(file);
+    const storagePath=`${user.id}/${employeeId}-${crypto.randomUUID()}.jpg`;
+    const {error}=await supabase.storage.from(EMPLOYEE_PHOTO_BUCKET).upload(storagePath,compressedPhoto,{
+      cacheControl:"3600",
+      contentType:"image/jpeg",
+      upsert:false
+    });
+    if(error)throw error;
+    return storagePath;
+  },[supabase,user]);
   const saveQueueRef=useRef<Promise<void>>(Promise.resolve());
   const latestSaveRequestRef=useRef(0);
   const [editingPeripheral,setEditingPeripheral]=useState<{kind:"Headset"|"Camera"|"Mouse"|"Keyboard";record:PeripheralRecord}|null>(null);
@@ -440,19 +505,6 @@ export default function Home() {
   },[hydrated,storageError,localStorageValues]);
 
   useEffect(()=>{
-    if(!hydrated||storageError)return;
-    let errorTimeout:number|undefined;
-    try{
-      localStorage.setItem("employee-records",JSON.stringify(employees));
-    }catch(error){
-      console.error("Could not save employees to browser storage",error);
-      const message=getErrorMessage(error,"Could not save employees in this browser.");
-      errorTimeout=window.setTimeout(()=>setStorageError({stage:"save",message}),0);
-    }
-    return ()=>{if(errorTimeout!==undefined)window.clearTimeout(errorTimeout);};
-  },[hydrated,storageError,employees]);
-
-  useEffect(()=>{
     if(!supabase||!user||!hydrated||inventoryReadyForUserId!==user.id)return;
     const requestId=++latestSaveRequestRef.current;
     const timeout=window.setTimeout(()=>{
@@ -463,6 +515,15 @@ export default function Home() {
         }).eq("id",1).select("id").single();
         if(error)throw error;
         if(!data)throw new Error("The shared inventory row was not updated.");
+        if(inventorySnapshot.employees.every(employee=>!employee.photo||isStoredEmployeePhoto(employee.photo))){
+          try{
+            localStorage.removeItem("employee-records");
+            setEmployeeStorageCleanupError("");
+          }catch(cleanupError){
+            console.error("Could not clear obsolete employee browser storage",cleanupError);
+            setEmployeeStorageCleanupError(getErrorMessage(cleanupError,"Could not clear the old employee browser-storage copy."));
+          }
+        }
         if(latestSaveRequestRef.current===requestId)setCloudSaveError("");
       }).catch(error=>{
         console.error("Could not save inventory to Supabase",error);
@@ -474,6 +535,82 @@ export default function Home() {
     return ()=>window.clearTimeout(timeout);
   },[supabase,user,hydrated,inventoryReadyForUserId,inventorySnapshot,saveRetry]);
 
+  useEffect(()=>{
+    if(!supabase||!user||!hydrated)return;
+    let active=true;
+    const refreshEmployeePhotoUrls=async()=>{
+      const paths=[...new Set(employees.map(employee=>employee.photo).filter(isStoredEmployeePhoto))];
+      if(!paths.length){
+        if(active){
+          setEmployeePhotoUrls({});
+          setEmployeePhotoUrlError("");
+        }
+        return;
+      }
+      try{
+        const {data,error}=await supabase.storage.from(EMPLOYEE_PHOTO_BUCKET).createSignedUrls(paths,EMPLOYEE_PHOTO_URL_TTL_SECONDS);
+        if(error)throw error;
+        const urls:Record<string,string>={};
+        const failures=(data??[]).filter(photo=>photo.error||!photo.path||!photo.signedUrl);
+        (data??[]).forEach(photo=>{
+          if(photo.path&&photo.signedUrl&&!photo.error)urls[photo.path]=photo.signedUrl;
+        });
+        if(!active)return;
+        setEmployeePhotoUrls(urls);
+          setEmployeePhotoUrlError(failures.length
+            ?`${failures.length} employee photo${failures.length===1?" could not":"s could not"} be loaded. ${failures[0].error??"Check the employee-photos Storage setup and access policies."}`
+          :"");
+      }catch(error){
+        if(!active)return;
+        console.error("Could not create employee photo links",error);
+        setEmployeePhotoUrlError(getErrorMessage(error,"Could not load employee photos from Supabase Storage."));
+      }
+    };
+    void refreshEmployeePhotoUrls();
+    const intervalId=window.setInterval(()=>void refreshEmployeePhotoUrls(),EMPLOYEE_PHOTO_URL_REFRESH_MS);
+    return ()=>{
+      active=false;
+      window.clearInterval(intervalId);
+    };
+  },[supabase,user,hydrated,employees,employeePhotoUrlRetry]);
+
+  useEffect(()=>{
+    activeInventoryUserIdRef.current=user?.id??null;
+  },[user]);
+
+  useEffect(()=>{
+    if(!supabase||!user||!hydrated||inventoryReadyForUserId!==user.id)return;
+    const pending=employees.filter(employee=>isLegacyEmployeePhoto(employee.photo)&&!employeePhotoMigrationAttemptedRef.current.has(`${user.id}:${employee.id}`));
+    if(!pending.length)return;
+    const attemptedKeys=pending.map(employee=>`${user.id}:${employee.id}`);
+    attemptedKeys.forEach(key=>employeePhotoMigrationAttemptedRef.current.add(key));
+    void (async()=>{
+      const replacements=new Map<number,{sourcePhoto:string;storagePath:string}>();
+      const failures:string[]=[];
+      for(const employee of pending){
+        try{
+          const storagePath=await uploadEmployeePhoto(employeePhotoDataUrlToFile(employee.photo),employee.id);
+          replacements.set(employee.id,{sourcePhoto:employee.photo,storagePath});
+        }catch(error){
+          failures.push(`${employee.firstName} ${employee.lastName}: ${getErrorMessage(error,"Photo upload failed.")}`);
+        }
+      }
+      if(activeInventoryUserIdRef.current!==user.id)return;
+      if(replacements.size){
+        setEmployees(current=>current.map(employee=>{
+          const replacement=replacements.get(employee.id);
+          return replacement&&employee.photo===replacement.sourcePhoto?{...employee,photo:replacement.storagePath}:employee;
+        }));
+      }
+      if(failures.length){
+        console.error("Could not migrate all employee photos",failures);
+        setEmployeePhotoUploadError(`Could not migrate ${failures.length} existing employee photo${failures.length===1?"":"s"}. ${failures[0]} Check the employee-photos Storage setup and retry.`);
+      }else{
+        setEmployeePhotoUploadError("");
+      }
+    })();
+  },[supabase,user,hydrated,inventoryReadyForUserId,employees,employeePhotoMigrationRetry,uploadEmployeePhoto]);
+
   function retryLocalStorage() {
     if(storageError?.stage==="load"){
       setHydrated(false);
@@ -483,6 +620,31 @@ export default function Home() {
       setStorageError(null);
     }
   }
+
+  function retryEmployeePhotoMigration() {
+    if(user){
+      employees.filter(employee=>isLegacyEmployeePhoto(employee.photo)).forEach(employee=>{
+        employeePhotoMigrationAttemptedRef.current.delete(`${user.id}:${employee.id}`);
+      });
+    }
+    setEmployeePhotoUploadError("");
+    setEmployeePhotoMigrationRetry(value=>value+1);
+  }
+
+  function retryEmployeePhotoUrls() {
+    setEmployeePhotoUrlRetry(value=>value+1);
+  }
+
+  function retryEmployeeStorageCleanup() {
+    try{
+      localStorage.removeItem("employee-records");
+      setEmployeeStorageCleanupError("");
+    }catch(error){
+      console.error("Could not clear obsolete employee browser storage",error);
+      setEmployeeStorageCleanupError(getErrorMessage(error,"Could not clear the old employee browser-storage copy."));
+    }
+  }
+
   function retryCloudLoad() {
     setCloudLoadError("");
     setDatabaseSetupRequired(false);
@@ -1284,8 +1446,8 @@ export default function Home() {
         const lastName=row[lastNameIndex]?.trim()||"";
         if(!firstName||!lastName)throw new Error(`Row ${index+1} must include both first and last names.`);
         const photo=photoIndex<0?"":row[photoIndex]||"";
-        if(photo&&!/^data:image\/[a-zA-Z0-9.+-]+;base64,/.test(photo)){
-          throw new Error(`Row ${index+1} has an invalid photo. Use an exported CSV or leave Photo blank.`);
+        if(photo&&!isLegacyEmployeePhoto(photo)&&!isStoredEmployeePhoto(photo)){
+          throw new Error(`Row ${index+1} has an invalid photo. Use an exported CSV, a valid image data URL, or leave Photo blank.`);
         }
         const key=`${firstName} ${lastName}`.toLowerCase();
         if(existingNames.has(key)){
@@ -1305,54 +1467,59 @@ export default function Home() {
     }
   }
 
-  function addEmployee(event:FormEvent<HTMLFormElement>) {
+  async function addEmployee(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form=new FormData(event.currentTarget);
-    const photoInput=form.get("photo") as File;
+    const photoInput=form.get("photo");
+    const photoFile=photoInput instanceof File&&photoInput.size?photoInput:null;
     const firstName=String(form.get("firstName")).trim();
     const lastName=String(form.get("lastName")).trim();
-    const save=(photo:string)=>{
+    const id=getCurrentTime();
+    setEmployeePhotoUploadError("");
+    setEmployeePhotoBusy(Boolean(photoFile));
+    try{
+      const photo=photoFile?await uploadEmployeePhoto(photoFile,id):"";
       setEmployees(current=>[{
-        id:getCurrentTime(),
+        id,
         firstName,
         lastName,
         photo
       },...current]);
       recordActivity("Added","Employee",`${firstName} ${lastName}`);
       setEmployeeModalOpen(false);
-    };
-    if(photoInput&&photoInput.size){
-      const reader=new FileReader();
-      reader.onload=()=>save(String(reader.result));
-      reader.readAsDataURL(photoInput);
-    }else{
-      save("");
+    }catch(error){
+      console.error("Could not save employee photo",error);
+      setEmployeePhotoUploadError(getErrorMessage(error,"Could not upload the employee photo to Supabase Storage."));
+    }finally{
+      setEmployeePhotoBusy(false);
     }
   }
 
-  function saveEmployeeEdit(event:FormEvent<HTMLFormElement>) {
+  async function saveEmployeeEdit(event:FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if(!editingEmployee)return;
     const form=new FormData(event.currentTarget);
     const firstName=String(form.get("firstName")).trim();
     const lastName=String(form.get("lastName")).trim();
-    const photoInput=form.get("photo") as File;
-    const save=(photo:string)=>{
+    const photoInput=form.get("photo");
+    const photoFile=photoInput instanceof File&&photoInput.size?photoInput:null;
+    setEmployeePhotoUploadError("");
+    setEmployeePhotoBusy(Boolean(photoFile));
+    try{
+      const photo=photoFile?await uploadEmployeePhoto(photoFile,editingEmployee.id):editingEmployee.photo;
       setEmployees(current=>current.map(employee=>employee.id===editingEmployee.id?{
         ...employee,
         firstName,
         lastName,
-        photo:photo||employee.photo
+        photo
       }:employee));
       recordActivity("Edited","Employee",`${editingEmployee.firstName} ${editingEmployee.lastName} → ${firstName} ${lastName}`);
       setEditingEmployee(null);
-    };
-    if(photoInput&&photoInput.size){
-      const reader=new FileReader();
-      reader.onload=()=>save(String(reader.result));
-      reader.readAsDataURL(photoInput);
-    }else{
-      save("");
+    }catch(error){
+      console.error("Could not update employee photo",error);
+      setEmployeePhotoUploadError(getErrorMessage(error,"Could not upload the employee photo to Supabase Storage."));
+    }finally{
+      setEmployeePhotoBusy(false);
     }
   }
 
@@ -1658,6 +1825,8 @@ export default function Home() {
 
   if(!hydrated)return <main className="storage-screen"><p>Loading your Supabase inventory…</p></main>;
 
+  const employeePhotoUrl=(photo:string)=>isLegacyEmployeePhoto(photo)?photo:employeePhotoUrls[photo]??"";
+
   return <main className="app-shell">
     <aside className="sidebar">
       <div className="brand"><Image className="brand-logo" src="/5elk-logo.png" width={468} height={484} alt="Own It inventory logo"/></div>
@@ -1688,6 +1857,9 @@ export default function Home() {
     <section className="content">
       {storageError&&<div className="storage-alert" role="alert"><span>{storageError.message}</span><button type="button" className="filter-button" onClick={retryLocalStorage}>Retry</button></div>}
       {cloudSaveError&&<div className="storage-alert" role="alert"><span>{cloudSaveError}</span><button type="button" className="filter-button" onClick={retryCloudSave}>Retry cloud save</button></div>}
+      {employeePhotoUploadError&&<div className="storage-alert" role="alert"><span>{employeePhotoUploadError}</span>{employees.some(employee=>isLegacyEmployeePhoto(employee.photo))&&<button type="button" className="filter-button" onClick={retryEmployeePhotoMigration}>Retry photo migration</button>}</div>}
+      {employeePhotoUrlError&&<div className="storage-alert" role="alert"><span>{employeePhotoUrlError}</span><button type="button" className="filter-button" onClick={retryEmployeePhotoUrls}>Retry photo links</button></div>}
+      {employeeStorageCleanupError&&<div className="storage-alert" role="alert"><span>{employeeStorageCleanupError}</span><button type="button" className="filter-button" onClick={retryEmployeeStorageCleanup}>Retry cleanup</button></div>}
       {activePage==="Stations" ? <>
         <header className="employee-header"><div><h1>Stations</h1></div><div className="header-actions employee-header-actions">
           {isAdmin&&<><input ref={stationImportRef} className="employee-import-input" type="file" accept=".csv,text/csv" onChange={importStations} aria-label="Import station CSV" hidden/>
@@ -1798,7 +1970,7 @@ export default function Home() {
             const assignedEmployee=employees.find(employee=>`${employee.firstName} ${employee.lastName}`===assignedEmployeeName);
             return <article className={`employee-card inventory-station-card station-dashboard-card ${selectedStation===name&&selectedFloor===floor?"selected":""}`} key={key} onClick={()=>{setSelectedFloor(floor);setSelectedStation(name);setStationDetailsModalOpen(false);setStationDetailsViewOpen(true);}}>
               <div className="employee-photo inventory-station-photo">
-                {assignedEmployee?.photo?<img src={assignedEmployee.photo} alt={`${assignedEmployee.firstName} ${assignedEmployee.lastName}`}/>:assignedEmployee?<span>{assignedEmployee.firstName.charAt(0)}{assignedEmployee.lastName.charAt(0)}</span>:<span>—</span>}
+                {assignedEmployee&&employeePhotoUrl(assignedEmployee.photo)?<img src={employeePhotoUrl(assignedEmployee.photo)} alt={`${assignedEmployee.firstName} ${assignedEmployee.lastName}`}/>:assignedEmployee?<span>{assignedEmployee.firstName.charAt(0)}{assignedEmployee.lastName.charAt(0)}</span>:<span>—</span>}
               </div>
               <div className="employee-info inventory-station-info"><p>{floor} · {name}</p><h2>{assignedEmployeeName||"Unassigned"}</h2></div>
               <div className="inventory-station-details">
@@ -1949,7 +2121,7 @@ export default function Home() {
       </div></header>
       <div className="employee-grid">
         {employees.map(employee=><article className="employee-card" key={employee.id}>
-          <div className="employee-photo">{employee.photo?<img src={employee.photo} alt={`${employee.firstName} ${employee.lastName}`}/>:<span>{employee.firstName.charAt(0)}{employee.lastName.charAt(0)}</span>}</div>
+          <div className="employee-photo">{employeePhotoUrl(employee.photo)?<img src={employeePhotoUrl(employee.photo)} alt={`${employee.firstName} ${employee.lastName}`}/>:<span>{employee.firstName.charAt(0)}{employee.lastName.charAt(0)}</span>}</div>
           <div className="employee-info"><p>Employee</p><h2>{employee.firstName} {employee.lastName}</h2></div>
           <div className="employee-actions"><RowActions label={`${employee.firstName} ${employee.lastName}`}
             onEdit={()=>setEditingEmployee(employee)}
@@ -2054,7 +2226,7 @@ export default function Home() {
             const monitor=[monitorsForStation?.monitor1,monitorsForStation?.monitor2].filter(Boolean).join(", ");
             return <article className="employee-card inventory-station-card" key={key}>
               <div className="employee-photo inventory-station-photo">
-                {assignedEmployee?.photo?<img src={assignedEmployee.photo} alt={`${assignedEmployee.firstName} ${assignedEmployee.lastName}`}/>:assignedEmployee?<span>{assignedEmployee.firstName.charAt(0)}{assignedEmployee.lastName.charAt(0)}</span>:<span>—</span>}
+                {assignedEmployee&&employeePhotoUrl(assignedEmployee.photo)?<img src={employeePhotoUrl(assignedEmployee.photo)} alt={`${assignedEmployee.firstName} ${assignedEmployee.lastName}`}/>:assignedEmployee?<span>{assignedEmployee.firstName.charAt(0)}{assignedEmployee.lastName.charAt(0)}</span>:<span>—</span>}
               </div>
               <div className="employee-info inventory-station-info"><p>{floor} · {name}</p><h2>{stationEmployeeAssignments[key]||"Unassigned"}</h2></div>
               <div className="inventory-station-details">
@@ -2149,13 +2321,13 @@ export default function Home() {
       <div className="modal-heading"><div><p className="eyebrow">Employee registration</p><h2>Add employee</h2></div><button type="button" onClick={()=>setEmployeeModalOpen(false)}>×</button></div>
       <div className="form-grid"><label>First name<input name="firstName" required placeholder="e.g. Juan"/></label><label>Last name<input name="lastName" required placeholder="e.g. Dela Cruz"/></label></div>
       <label>Picture<input name="photo" type="file" accept="image/*"/></label>
-      <div className="modal-actions"><button type="button" onClick={()=>setEmployeeModalOpen(false)}>Cancel</button><button type="submit" className="add-button"><Icon name="plus"/>Add employee</button></div>
+      <div className="modal-actions"><button type="button" onClick={()=>setEmployeeModalOpen(false)} disabled={employeePhotoBusy}>Cancel</button><button type="submit" className="add-button" disabled={employeePhotoBusy}><Icon name="plus"/>{employeePhotoBusy?"Uploading photo…":"Add employee"}</button></div>
     </form></div>}
     {editingEmployee&&<div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&setEditingEmployee(null)}><form className="modal" onSubmit={saveEmployeeEdit}>
       <div className="modal-heading"><div><p className="eyebrow">Employee record</p><h2>Edit employee</h2></div><button type="button" onClick={()=>setEditingEmployee(null)}>×</button></div>
       <div className="form-grid"><label>First name<input name="firstName" required defaultValue={editingEmployee.firstName}/></label><label>Last name<input name="lastName" required defaultValue={editingEmployee.lastName}/></label></div>
       <label>Picture<input name="photo" type="file" accept="image/*"/></label>
-      <div className="modal-actions"><button type="button" onClick={()=>setEditingEmployee(null)}>Cancel</button><button type="submit" className="add-button">Save changes</button></div>
+      <div className="modal-actions"><button type="button" onClick={()=>setEditingEmployee(null)} disabled={employeePhotoBusy}>Cancel</button><button type="submit" className="add-button" disabled={employeePhotoBusy}>{employeePhotoBusy?"Uploading photo…":"Save changes"}</button></div>
     </form></div>}
     {stationEditChoice&&<div className="modal-backdrop" onMouseDown={event=>event.target===event.currentTarget&&setStationEditChoice(null)}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="station-edit-choice-title">
       <div className="modal-heading"><div><p className="eyebrow">{stationEditChoice.floor} · {stationEditChoice.name}</p><h2 id="station-edit-choice-title">What would you like to edit?</h2></div><button type="button" onClick={()=>setStationEditChoice(null)} aria-label="Close">×</button></div>
