@@ -1589,7 +1589,6 @@ export default function Home() {
       <Image className="auth-logo" src="/5elk-logo.png" width={468} height={484} alt="Own It inventory logo"/>
       <p className="eyebrow">Own It Inventory</p>
       <h1>{authMode==="signUp"?"Create your account":"Sign in"}</h1>
-      <p className="auth-description">Accounts start as Users and share the company inventory; an Admin can change each role.</p>
       <label>Email<input name="email" type="email" required autoComplete="email" /></label>
       <label>Password<input name="password" type="password" required minLength={6} autoComplete={authMode==="signUp"?"new-password":"current-password"} /></label>
       {authError&&<p className="auth-error" role="alert">{authError}</p>}
