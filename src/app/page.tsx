@@ -15,7 +15,7 @@ type SupplierRecord = { id:number; name:string; contact:string; email:string; ph
 type BrandRecord = { id:number; name:string };
 type EmployeeRecord = { id:number; firstName:string; lastName:string; photo:string };
 type ActivityAction = "Added"|"Edited"|"Deleted";
-type ActivityRecord = { id:string; action:ActivityAction; entity:string; label:string; timestamp:string };
+type ActivityRecord = { id:string; action:ActivityAction; entity:string; label:string; timestamp:string; actor?:string };
 type InventoryRole = "admin"|"user";
 type UserProfile = { id:string; email:string|null; role:InventoryRole; created_at:string };
 const assetPages=["CPU","Monitor","Headset","Camera","Mouse","Keyboard"] as const;
@@ -510,6 +510,7 @@ export default function Home() {
       if(error)throw error;
       setUserProfiles(current=>current.map(currentProfile=>currentProfile.id===profile.id?{...currentProfile,role}:currentProfile));
       setUserRoleDrafts(current=>({...current,[profile.id]:role}));
+      recordActivity("Edited","Account role",`${profile.email||`Account ${profile.id.slice(0,8)}`} · ${profile.role} → ${role}`);
     }catch(error){
       console.error("Could not update account role",error);
       setUserManagementError(getErrorMessage(error,"Could not update the account role."));
@@ -569,8 +570,10 @@ export default function Home() {
     if(!entries.length)return;
     const now=getCurrentTime();
     const timestamp=new Date(now).toISOString();
+    const actor=user?.email||(user?`Account ${user.id.slice(0,8)}`:undefined);
     const records=entries.map((entry,index)=>({
       ...entry,
+      actor,
       id:`${now}-${index}-${Math.random().toString(36).slice(2,8)}`,
       timestamp
     }));
@@ -2012,15 +2015,15 @@ export default function Home() {
       <p className="user-management-note">New accounts are created through the sign-up screen and start as Users. At least one Admin account must remain.</p>
       </> : activePage==="Reports" ? <>
       <header className="activity-header">
-        <div><h1>Reports</h1><p className="activity-subtitle">Recent additions, edits, and deletions</p></div>
+        <div><h1>Reports</h1><p className="activity-subtitle">Recent inventory and account changes</p></div>
         <span className="activity-total">{activityLog.length} activities</span>
       </header>
       <div className="activity-feed" aria-label="Activity notifications">
         {activityLog.length?activityLog.map(activity=><article className="activity-notification" key={activity.id}>
           <span className={`activity-action ${activity.action.toLowerCase()}`}>{activity.action}</span>
-          <div className="activity-message"><strong>{activity.entity}</strong><span>{activity.label}</span></div>
+          <div className="activity-message"><strong>{activity.entity}</strong><span>{activity.label}</span><span className="activity-actor">Changed by {activity.actor||"Account not recorded"}</span></div>
           <time dateTime={activity.timestamp}>{new Date(activity.timestamp).toLocaleString()}</time>
-        </article>):<div className="activity-empty">No activity yet. Added, edited, and deleted records will appear here.</div>}
+        </article>):<div className="activity-empty">No activity yet. Inventory changes and account-role updates will appear here.</div>}
       </div>
       </> : <>
       <header><div><h1>{activePage}</h1></div></header>
